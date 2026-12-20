@@ -4429,10 +4429,9 @@ int devquery(tommy_list* high, tommy_list* low)
 	}
 #else
 	(void)high;
-	(void)low;
 
-	/* device operations are unsupported in this platform */
-	failed = 1;
+	/* no device is found in this platform, so device operations have nothing to do */
+	(void)low;
 #endif
 
 	return failed ? -1 : degraded ? 1 : 0;
