@@ -153,7 +153,7 @@ static const char* find_zpool(void)
 }
 #endif
 
-#if HAVE_LINUX_DEVICE
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
 
 static const char* smartctl_paths[] = {
 #ifdef SMARTCTL_PATH
@@ -1456,6 +1456,46 @@ static int devresolve(uint64_t device, char* path, size_t path_size)
 		return 0;
 
 	return -1;
+}
+#endif
+
+#ifdef __APPLE__
+static int devresolve(uint64_t device, char* path, size_t path_size)
+{
+	char name[PATH_MAX];
+
+	if (devname_r((dev_t)device, S_IFBLK, name, sizeof(name)) == 0) {
+		log_tag("resolve:devname:%u:%u: not found\n", major(device), minor(device));
+		return -1;
+	}
+
+	pathprint(path, path_size, "/dev/%s", name);
+
+	log_tag("resolve:devname:%u:%u:%s: found\n", major(device), minor(device), path);
+
+	return 0;
+}
+
+/**
+ * Get the device of a filesystem.
+ *
+ * Network and virtual filesystems have a device number without a block device.
+ * They leave the list empty, as they have no physical disk to manage.
+ */
+static int devdereference(uint64_t device, const char* dir, tommy_list* devlist)
+{
+	char path[PATH_MAX];
+
+	if (devresolve(device, path, sizeof(path)) != 0) {
+		log_tag("dereference:skip:%s:%u:%u: no block device\n", esc_tag(dir), major(device), minor(device));
+		return 0;
+	}
+
+	struct dev_struct* dev = malloc_nofail(sizeof(struct dev_struct));
+	dev->device = device;
+	tommy_list_insert_tail(devlist, &dev->node, dev);
+
+	return 0;
 }
 #endif
 
@@ -3268,6 +3308,157 @@ void fssnapshot_unmount(const struct fssnapshot_struct* fss)
 }
 
 /****************************************************************************/
+/* iokit */
+
+#ifdef __APPLE__
+/**
+ * Get an attribute of an IOKit entry.
+ *
+ * If a dictionary is specified, the attribute is read from the nearest one
+ * with that name, starting from the entry and going up to the hardware.
+ *
+ * Return 0 if missing. The returned value must be released.
+ */
+static CFTypeRef ioattr(io_registry_entry_t entry, CFStringRef dict, CFStringRef key)
+{
+	if (!dict)
+		return IORegistryEntryCreateCFProperty(entry, key, kCFAllocatorDefault, 0);
+
+	CFTypeRef map = IORegistryEntrySearchCFProperty(entry, kIOServicePlane, dict, kCFAllocatorDefault, kIORegistryIterateRecursively | kIORegistryIterateParents);
+	if (!map)
+		return 0;
+
+	CFTypeRef value = CFDictionaryGetValue(map, key);
+	if (value)
+		CFRetain(value);
+
+	CFRelease(map);
+	return value;
+}
+
+static int ioattr_str(io_registry_entry_t entry, CFStringRef dict, CFStringRef key, char* str, size_t str_size)
+{
+	int ret = -1;
+
+	CFTypeRef value = ioattr(entry, dict, key);
+	if (!value)
+		return -1;
+
+	if (CFGetTypeID(value) == CFStringGetTypeID() && CFStringGetCString(value, str, str_size, kCFStringEncodingUTF8)) {
+		strtrim(str);
+		if (*str != 0)
+			ret = 0;
+	}
+
+	CFRelease(value);
+	return ret;
+}
+
+static int ioattr_num(io_registry_entry_t entry, CFStringRef dict, CFStringRef key, uint64_t* num)
+{
+	int ret = -1;
+
+	CFTypeRef value = ioattr(entry, dict, key);
+	if (!value)
+		return -1;
+
+	if (CFGetTypeID(value) == CFNumberGetTypeID() && CFNumberGetValue(value, kCFNumberSInt64Type, num))
+		ret = 0;
+
+	CFRelease(value);
+	return ret;
+}
+
+/**
+ * Get the IOKit media of a device.
+ * Return 0 if missing. The returned object must be released.
+ */
+static io_service_t iomedia(uint64_t device)
+{
+	char file[PATH_MAX];
+
+	if (devresolve(device, file, sizeof(file)) != 0)
+		return 0;
+
+	/* 0 is the default port, as the name of its constant depends on the macOS version */
+	return IOServiceGetMatchingService(0, IOBSDNameMatching(0, 0, file + strlen("/dev/")));
+}
+
+/**
+ * Iterate over all the IOKit entries above the specified one, up to the hardware.
+ *
+ * If an entry has more than one parent, like with RAID and Fusion, all of them
+ * are followed, but any entry is always reported only once.
+ *
+ * Return 0 on error. The returned object must be released.
+ */
+static io_iterator_t ioparents(io_registry_entry_t entry)
+{
+	io_iterator_t iter;
+
+	if (IORegistryEntryCreateIterator(entry, kIOServicePlane, kIORegistryIterateRecursively | kIORegistryIterateParents, &iter) != KERN_SUCCESS)
+		return 0;
+
+	return iter;
+}
+
+/**
+ * Get the media of a physical disk from its block storage driver.
+ *
+ * Only the media directly under a block storage driver is a physical disk.
+ * The "Whole" attribute is not enough, because it's also set for the disks
+ * synthesized by APFS and RAID.
+ *
+ * Return 0 if the entry is not a driver. The returned object must be released.
+ */
+static io_registry_entry_t iophysical(io_registry_entry_t entry)
+{
+	io_registry_entry_t media;
+
+	if (!IOObjectConformsTo(entry, kIOBlockStorageDriverClass))
+		return 0;
+
+	if (IORegistryEntryGetChildEntry(entry, kIOServicePlane, &media) != KERN_SUCCESS)
+		return 0;
+
+	return media;
+}
+
+/**
+ * Get the serial number of a physical disk.
+ */
+static int ioserial(io_registry_entry_t media, char* serial, size_t serial_size)
+{
+	if (ioattr_str(media, CFSTR(kIOPropertyDeviceCharacteristicsKey), CFSTR(kIOPropertyProductSerialNumberKey), serial, serial_size) == 0)
+		return 0;
+
+	io_iterator_t iter = ioparents(media);
+	if (!iter)
+		return -1;
+
+	/*
+	 * Some USB disks have the serial number only in the USB device.
+	 *
+	 * Stop at the first USB device, even without a serial number, because the
+	 * next ones are hubs, and all their disks would get the same serial number.
+	 */
+	int ret = -1;
+	int found = 0;
+	io_registry_entry_t entry;
+	while (!found && (entry = IOIteratorNext(iter)) != 0) {
+		if (IOObjectConformsTo(entry, "IOUSBHostDevice")) {
+			found = 1;
+			ret = ioattr_str(entry, 0, CFSTR("USB Serial Number"), serial, serial_size);
+		}
+		IOObjectRelease(entry);
+	}
+
+	IOObjectRelease(iter);
+	return ret;
+}
+#endif
+
+/****************************************************************************/
 /* dev */
 
 /**
@@ -3462,6 +3653,82 @@ static int devtree(devinfo_t* parent, dev_t device, tommy_list* list, int* degra
 }
 #endif
 
+#ifdef __APPLE__
+static int devtree(devinfo_t* parent, uint64_t device, tommy_list* list, int* degraded)
+{
+	int found = 0;
+	int failed = 0;
+
+	(void)degraded; /* not detected in macOS */
+
+	io_service_t service = iomedia(device);
+	if (!service) {
+		/* LCOV_EXCL_START */
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	io_iterator_t iter = ioparents(service);
+	IOObjectRelease(service);
+	if (!iter) {
+		/* LCOV_EXCL_START */
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	io_registry_entry_t entry;
+	while ((entry = IOIteratorNext(iter)) != 0) {
+		char name[PATH_MAX];
+		char path[PATH_MAX];
+		struct stat st;
+		devinfo_t* devinfo;
+
+		io_registry_entry_t media = iophysical(entry);
+		IOObjectRelease(entry);
+		if (!media)
+			continue;
+
+		int ret = ioattr_str(media, 0, CFSTR(kIOBSDNameKey), name, sizeof(name));
+		IOObjectRelease(media);
+		if (ret != 0) {
+			/* LCOV_EXCL_START */
+			failed = 1;
+			continue;
+			/* LCOV_EXCL_STOP */
+		}
+
+		pathprint(path, sizeof(path), "/dev/%s", name);
+		if (stat(path, &st) != 0) {
+			/* LCOV_EXCL_START */
+			log_error(errno, "Failed to stat '%s'. %s.\n", path, strerror(errno));
+			failed = 1;
+			continue;
+			/* LCOV_EXCL_STOP */
+		}
+
+		devinfo = calloc_nofail(1, sizeof(devinfo_t));
+
+		devinfo->device = st.st_rdev;
+		pathcpy(devinfo->name, sizeof(devinfo->name), parent->name);
+		pathcpy(devinfo->smartctl, sizeof(devinfo->smartctl), parent->smartctl);
+		pathcpy(devinfo->smartctl_info, sizeof(devinfo->smartctl_info), parent->smartctl_info);
+		memcpy(devinfo->smartignore, parent->smartignore, sizeof(devinfo->smartignore));
+		pathcpy(devinfo->file, sizeof(devinfo->file), path);
+		devinfo->parent = parent;
+		devinfo->is_array = parent->is_array;
+
+		/* insert in the list */
+		tommy_list_insert_tail(list, &devinfo->node, devinfo);
+		found = 1;
+	}
+
+	IOObjectRelease(iter);
+
+	/* retain resolved disks even when another one failed */
+	return failed || !found ? -1 : 0;
+}
+#endif
+
 /**
  * Compute disk usage by aggregating access statistics.
  */
@@ -3538,6 +3805,46 @@ static int devstat(dev_t device, uint64_t* count)
 }
 #endif
 
+#ifdef __APPLE__
+static int devstat(uint64_t device, uint64_t* count)
+{
+	*count = 0;
+
+	io_service_t media = iomedia(device);
+	if (!media) {
+		/* LCOV_EXCL_START */
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	io_iterator_t iter = ioparents(media);
+	IOObjectRelease(media);
+	if (!iter) {
+		/* LCOV_EXCL_START */
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	/* only physical disks have statistics */
+	io_registry_entry_t entry;
+	while ((entry = IOIteratorNext(iter)) != 0) {
+		if (IOObjectConformsTo(entry, kIOBlockStorageDriverClass)) {
+			uint64_t v;
+
+			/* sum reads and writes completed */
+			if (ioattr_num(entry, CFSTR(kIOBlockStorageDriverStatisticsKey), CFSTR(kIOBlockStorageDriverStatisticsReadsKey), &v) == 0)
+				*count += v;
+			if (ioattr_num(entry, CFSTR(kIOBlockStorageDriverStatisticsKey), CFSTR(kIOBlockStorageDriverStatisticsWritesKey), &v) == 0)
+				*count += v;
+		}
+		IOObjectRelease(entry);
+	}
+
+	IOObjectRelease(iter);
+	return 0;
+}
+#endif
+
 /**
  * Max number of arguments supported.
  */
@@ -3546,8 +3853,8 @@ static int devstat(dev_t device, uint64_t* count)
 /**
  * Get SMART attributes.
  */
-#if HAVE_LINUX_DEVICE
-static int devsmart(dev_t device, const char* name, const char* smartctl, const char* smartctl_info, struct smart_attr* smart, uint64_t* info, char* serial, char* family, char* model, char* interface)
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
+static int devsmart(uint64_t device, const char* name, const char* smartctl, const char* smartctl_info, struct smart_attr* smart, uint64_t* info, char* serial, char* family, char* model, char* interface)
 {
 	char file[PATH_MAX];
 	OS_FILE* f;
@@ -3712,11 +4019,68 @@ static void devattr(dev_t device, uint64_t* info, char* serial, char* family, ch
 }
 #endif
 
+#ifdef __APPLE__
+/**
+ * Get the rotation rate. 0 for SSD, 1 for rotational disks with unknown rate.
+ * Return !=0 if it's not known.
+ */
+static int devrotation(io_registry_entry_t media, uint64_t* rotation)
+{
+	char buf[SMART_MAX];
+
+	if (ioattr_str(media, CFSTR(kIOPropertyDeviceCharacteristicsKey), CFSTR(kIOPropertyMediumTypeKey), buf, sizeof(buf)) != 0)
+		return -1;
+
+	if (strcmp(buf, kIOPropertyMediumTypeSolidStateKey) == 0)
+		*rotation = 0;
+	else if (strcmp(buf, kIOPropertyMediumTypeRotationalKey) == 0)
+		*rotation = 1;
+	else
+		return -1;
+
+	return 0;
+}
+
+static void devattr(uint64_t device, uint64_t* info, char* serial, char* family, char* model, char* interface)
+{
+	char buf[SMART_MAX];
+
+	(void)family; /* not available, smartctl uses an internal database to get it */
+
+	io_service_t media = iomedia(device);
+	if (!media) {
+		/* LCOV_EXCL_START */
+		return;
+		/* LCOV_EXCL_STOP */
+	}
+
+	if (info[INFO_SIZE] == SMART_UNASSIGNED)
+		ioattr_num(media, 0, CFSTR(kIOMediaSizeKey), &info[INFO_SIZE]);
+
+	if (info[INFO_ROTATION_RATE] == SMART_UNASSIGNED)
+		devrotation(media, &info[INFO_ROTATION_RATE]);
+
+	if (*model == 0 && ioattr_str(media, CFSTR(kIOPropertyDeviceCharacteristicsKey), CFSTR(kIOPropertyProductNameKey), buf, sizeof(buf)) == 0)
+		pathcpy(model, SMART_MAX, buf);
+
+	if (*serial == 0 && ioserial(media, buf, sizeof(buf)) == 0)
+		pathcpy(serial, SMART_MAX, buf);
+
+	/* always override interface if it's usb */
+	if (ioattr_str(media, CFSTR(kIOPropertyProtocolCharacteristicsKey), CFSTR(kIOPropertyPhysicalInterconnectTypeKey), buf, sizeof(buf)) == 0) {
+		if (*interface == 0 || strcmp(buf, kIOPropertyPhysicalInterconnectTypeUSB) == 0)
+			pathcpy(interface, SMART_MAX, buf);
+	}
+
+	IOObjectRelease(media);
+}
+#endif
+
 /**
  * Get POWER state.
  */
-#if HAVE_LINUX_DEVICE
-static int devprobe(dev_t device, const char* name, const char* smartctl, const char* smartctl_info, int* power, struct smart_attr* smart, uint64_t* info, char* serial, char* family, char* model, char* interface)
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
+static int devprobe(uint64_t device, const char* name, const char* smartctl, const char* smartctl_info, int* power, struct smart_attr* smart, uint64_t* info, char* serial, char* family, char* model, char* interface)
 {
 	char file[PATH_MAX];
 	OS_FILE* f;
@@ -3945,11 +4309,22 @@ static int devdown(dev_t device, const char* name, const char* smartctl)
 }
 #endif
 
+#ifdef __APPLE__
+static int devdown(uint64_t device, const char* name, const char* smartctl)
+{
+	(void)smartctl;
+
+	/* smartctl in macOS implements neither the standby command nor the check of the power mode */
+	log_error(EEXTERNAL, "Spindown of device '%u:%u' for disk '%s' is not supported on macOS.\n", major(device), minor(device), name);
+	return -1;
+}
+#endif
+
 /**
  * Spin down a specific device if it's up.
  */
-#if HAVE_LINUX_DEVICE
-static int devdownifup(dev_t device, const char* name, const char* smartctl, const char* smartctl_info, int* power)
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
+static int devdownifup(uint64_t device, const char* name, const char* smartctl, const char* smartctl_info, int* power)
 {
 	*power = POWER_UNKNOWN;
 
@@ -3980,6 +4355,21 @@ static int devpower(dev_t device)
 		return 1; /* assume rotational if unknown */
 
 	return rotational != 0;
+}
+#endif
+
+#ifdef __APPLE__
+static int devpower(uint64_t device)
+{
+	uint64_t rotation = 1; /* assume rotational if unknown */
+
+	io_service_t media = iomedia(device);
+	if (media) {
+		devrotation(media, &rotation);
+		IOObjectRelease(media);
+	}
+
+	return rotation != 0;
 }
 #endif
 
@@ -4081,6 +4471,80 @@ static int devup(dev_t device, const char* name)
 }
 #endif
 
+#ifdef __APPLE__
+static int devup(uint64_t device, const char* name)
+{
+	char file[PATH_MAX];
+	char raw[PATH_MAX];
+	char buf[4096];
+	uint64_t block_count;
+	uint32_t block_size;
+	int f;
+
+	if (devresolve(device, file, sizeof(file)) != 0) {
+		/* LCOV_EXCL_START */
+		log_error(EEXTERNAL, "Failed to resolve device '%u:%u'.\n", major(device), minor(device));
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	/* use the raw device, as the block one is cached, and a cached read doesn't spin up the disk */
+	pathprint(raw, sizeof(raw), "/dev/r%s", file + strlen("/dev/"));
+
+	f = open(raw, O_RDONLY);
+	if (f < 0) {
+		/* LCOV_EXCL_START */
+		log_tag("device:%s:%s:error:%d\n", file, name, errno);
+		log_error(errno, "Failed to open device '%u:%u'.\n", major(device), minor(device));
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	if (fcntl(f, F_NOCACHE, 1) < 0) {
+		/* LCOV_EXCL_START */
+		log_tag("device:%s:%s:error:%d\n", file, name, errno);
+		log_error(errno, "Failed to disable the cache of device '%u:%u'.\n", major(device), minor(device));
+		close(f);
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	if (ioctl(f, DKIOCGETBLOCKCOUNT, &block_count) < 0 || ioctl(f, DKIOCGETBLOCKSIZE, &block_size) < 0) {
+		/* LCOV_EXCL_START */
+		log_tag("device:%s:%s:error:%d\n", file, name, errno);
+		log_error(errno, "Failed to get device size '%u:%u'.\n", major(device), minor(device));
+		close(f);
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	/* select a random offset, aligned for any sector size */
+	uint64_t blocks = block_count * block_size / sizeof(buf);
+	uint64_t offset = blocks > 0 ? (random_u64() % blocks) * sizeof(buf) : 0;
+
+	if (pread(f, buf, sizeof(buf), offset) < 0) {
+		/* LCOV_EXCL_START */
+		log_tag("device:%s:%s:error:%d\n", file, name, errno);
+		log_error(errno, "Failed to read device '%u:%u'.\n", major(device), minor(device));
+		close(f);
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	if (close(f) < 0) {
+		/* LCOV_EXCL_START */
+		log_tag("device:%s:%s:error:%d\n", file, name, errno);
+		log_error(errno, "Failed to close device '%u:%u'.\n", major(device), minor(device));
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	log_tag("attr:%s:%s:power:up\n", file, name);
+
+	return 0;
+}
+#endif
+
 /**
  * Thread for spinning up.
  *
@@ -4090,7 +4554,7 @@ static int devup(dev_t device, const char* name)
  */
 static void* thread_spinup(void* arg)
 {
-#if HAVE_LINUX_DEVICE
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
 	devinfo_t* devinfo = arg;
 	int ret;
 
@@ -4142,7 +4606,7 @@ static void* thread_spinup(void* arg)
  */
 static void* thread_spindown(void* arg)
 {
-#if HAVE_LINUX_DEVICE
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
 	devinfo_t* devinfo = arg;
 
 	/* only for members of the array and rotational devices */
@@ -4170,7 +4634,7 @@ static void* thread_spindown(void* arg)
  */
 static void* thread_spindownifup(void* arg)
 {
-#if HAVE_LINUX_DEVICE
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
 	devinfo_t* devinfo = arg;
 
 	/* only for members of the array and rotational devices */
@@ -4200,7 +4664,7 @@ static void* thread_spindownifup(void* arg)
  */
 static void* thread_smart(void* arg)
 {
-#if HAVE_LINUX_DEVICE
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
 	devinfo_t* devinfo = arg;
 
 	if (devsmart(devinfo->device, devinfo->name, devinfo->smartctl, devinfo->smartctl_info, devinfo->smart, devinfo->info, devinfo->serial, devinfo->family, devinfo->model, devinfo->interf) != 0) {
@@ -4229,7 +4693,7 @@ static void* thread_smart(void* arg)
  */
 static void* thread_probe(void* arg)
 {
-#if HAVE_LINUX_DEVICE
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
 	devinfo_t* devinfo = arg;
 
 	if (devprobe(devinfo->device, devinfo->name, devinfo->smartctl, devinfo->smartctl_info, &devinfo->power, devinfo->smart, devinfo->info, devinfo->serial, devinfo->family, devinfo->model, devinfo->interf) != 0) {
@@ -4339,7 +4803,6 @@ int devquery(tommy_list* high, tommy_list* low)
 	int degraded = 0;
 	int failed = 0;
 #if HAVE_LINUX_DEVICE
-	tommy_node* i;
 	struct stat st;
 
 	/* sysfs interface is required */
@@ -4349,6 +4812,10 @@ int devquery(tommy_list* high, tommy_list* low)
 		return -1;
 		/* LCOV_EXCL_STOP */
 	}
+#endif
+
+#if HAVE_LINUX_DEVICE || defined(__APPLE__)
+	tommy_node* i;
 
 	/* for each high device */
 	for (i = tommy_list_head(high); i != 0; i = i->next) {
@@ -4563,6 +5030,34 @@ int devmap(void)
 	}
 
 	closedir(d);
+#endif
+
+#ifdef __APPLE__
+	io_iterator_t iter;
+	io_registry_entry_t entry;
+
+	if (IOServiceGetMatchingServices(0, IOServiceMatching(kIOBlockStorageDriverClass), &iter) != KERN_SUCCESS) {
+		/* LCOV_EXCL_START */
+		return -1;
+		/* LCOV_EXCL_STOP */
+	}
+
+	while ((entry = IOIteratorNext(iter)) != 0) {
+		char name[PATH_MAX];
+		char serial[SMART_MAX];
+
+		io_registry_entry_t media = iophysical(entry);
+		IOObjectRelease(entry);
+		if (!media)
+			continue;
+
+		if (ioattr_str(media, 0, CFSTR(kIOBSDNameKey), name, sizeof(name)) == 0 && ioserial(media, serial, sizeof(serial)) == 0)
+			log_tag("map:/dev/%s:%s\n", name, esc_tag(serial));
+
+		IOObjectRelease(media);
+	}
+
+	IOObjectRelease(iter);
 #endif
 	log_tag("map_end:\n");
 	return 0;

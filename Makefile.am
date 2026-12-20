@@ -5,9 +5,9 @@ AM_CPPFLAGS = -DSYSCONFDIR="\"${sysconfdir}\""
 CLEANFILES =
 
 if HAVE_DISK_ARBITRATION
-snapraid_LDFLAGS = -framework CoreFoundation -framework DiskArbitration
-mktest_LDFLAGS = -framework CoreFoundation -framework DiskArbitration
-mkstream_LDFLAGS = -framework CoreFoundation -framework DiskArbitration
+snapraid_LDFLAGS = -framework CoreFoundation -framework DiskArbitration -framework IOKit
+mktest_LDFLAGS = -framework CoreFoundation -framework DiskArbitration -framework IOKit
+mkstream_LDFLAGS = -framework CoreFoundation -framework DiskArbitration -framework IOKit
 endif # HAVE_DISK_ARBITRATION
 
 # Windows
